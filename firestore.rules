@@ -1,0 +1,1470 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 256 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isPhoneAuthUser() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower().matches('^tel\\.[0-9]{7,15}@tel\\.schoolaria\\.app$');
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && (
+          request.auth.token.email_verified == true ||
+          isPhoneAuthUser()
+        );
+    }
+
+    function authEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function safeEmailKey(email) {
+      return email.lower().replace('[^a-z0-9_\\-]', '_');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function ownsExistingSchool(schoolId) {
+      return isValidId(schoolId)
+        && exists(/databases/$(database)/documents/schools/$(schoolId))
+        && get(/databases/$(database)/documents/schools/$(schoolId)).data.ownerId == request.auth.uid;
+    }
+
+    function schoolBelongsToOwner(schoolId, docOwnerId) {
+      return isValidId(schoolId)
+        && exists(/databases/$(database)/documents/schools/$(schoolId))
+        && get(/databases/$(database)/documents/schools/$(schoolId)).data.ownerId == docOwnerId;
+    }
+
+    function isStudentLockedEmailInSchool(schoolId, email) {
+      return isValidId(schoolId)
+        && email is string
+        && email.size() >= 3
+        && exists(/databases/$(database)/documents/studentLocks/$(('stulock_' + schoolId + '_' + safeEmailKey(email))));
+    }
+
+    function isStudentLockedInSchool(schoolId) {
+      return isStudentLockedEmailInSchool(schoolId, authEmail());
+    }
+
+    function isCenseurInSchool(schoolId) {
+      return isValidId(schoolId)
+        && exists(/databases/$(database)/documents/schools/$(schoolId))
+        && !isStudentLockedInSchool(schoolId)
+        && (
+          exists(/databases/$(database)/documents/memberships/$(('mem_' + schoolId + '_censeur_' + safeEmailKey(authEmail())))) ||
+          ('censeurEmails' in schoolDoc(schoolId) && schoolDoc(schoolId).censeurEmails is list && authEmail() in schoolDoc(schoolId).censeurEmails)
+        );
+    }
+
+    function isSecretaireInSchool(schoolId) {
+      return isValidId(schoolId)
+        && !isStudentLockedInSchool(schoolId)
+        && exists(/databases/$(database)/documents/memberships/$(('mem_' + schoolId + '_secretaire_' + safeEmailKey(authEmail()))));
+    }
+
+    function isManagementInSchool(schoolId) {
+      return isCenseurInSchool(schoolId) || isSecretaireInSchool(schoolId);
+    }
+
+    function isDirectorInSchool(schoolId) {
+      let sch = schoolDoc(schoolId);
+      return isValidId(schoolId)
+        && exists(/databases/$(database)/documents/schools/$(schoolId))
+        && (
+          sch.ownerId == request.auth.uid ||
+          ('ownerEmail' in sch && sch.ownerEmail is string && sch.ownerEmail.lower() == authEmail())
+        );
+    }
+
+    function isTeacherInSchool(schoolId) {
+      let sch = schoolDoc(schoolId);
+      return isValidId(schoolId)
+        && exists(/databases/$(database)/documents/schools/$(schoolId))
+        && !isStudentLockedInSchool(schoolId)
+        && (
+          ('teacherEmails' in sch && sch.teacherEmails is list && authEmail() in sch.teacherEmails) ||
+          ('staffEmails' in sch && sch.staffEmails is list && authEmail() in sch.staffEmails) ||
+          exists(/databases/$(database)/documents/memberships/$(('mem_' + schoolId + '_teacher_' + safeEmailKey(authEmail()))))
+        );
+    }
+
+    function isMemberByDocId(schoolId) {
+      return isValidId(schoolId) && (
+        isCenseurInSchool(schoolId) ||
+        isSecretaireInSchool(schoolId) ||
+        (
+          !isStudentLockedInSchool(schoolId) &&
+          exists(/databases/$(database)/documents/memberships/$(('mem_' + schoolId + '_teacher_' + safeEmailKey(authEmail()))))
+        ) ||
+        exists(/databases/$(database)/documents/memberships/$(('mem_' + schoolId + '_parent_' + safeEmailKey(authEmail()))))
+      );
+    }
+
+    function schoolDoc(schoolId) {
+      return get(/databases/$(database)/documents/schools/$(schoolId)).data;
+    }
+
+    function canManageEnrollmentsInSchool(schoolId, docOwnerId) {
+      return schoolBelongsToOwner(schoolId, docOwnerId) && (
+        schoolDoc(schoolId).ownerId == request.auth.uid ||
+        isSecretaireInSchool(schoolId)
+      );
+    }
+
+    function canManageClassesInSchool(schoolId, docOwnerId) {
+      return schoolBelongsToOwner(schoolId, docOwnerId) && (
+        schoolDoc(schoolId).ownerId == request.auth.uid ||
+        isCenseurInSchool(schoolId) ||
+        isSecretaireInSchool(schoolId)
+      );
+    }
+
+    function canManageStudentsInSchool(schoolId, docOwnerId) {
+      return schoolBelongsToOwner(schoolId, docOwnerId) && (
+        schoolDoc(schoolId).ownerId == request.auth.uid ||
+        isManagementInSchool(schoolId)
+      );
+    }
+
+    function canManagePedagogyInSchool(schoolId, docOwnerId) {
+      return schoolBelongsToOwner(schoolId, docOwnerId) && (
+        schoolDoc(schoolId).ownerId == request.auth.uid ||
+        isCenseurInSchool(schoolId)
+      );
+    }
+
+    function isRecipientCenseurInSchool(schoolId, email) {
+      let sch = schoolDoc(schoolId);
+      let lowerEmail = email.lower();
+      return email is string
+        && lowerEmail.size() >= 3
+        && (
+          ('censeurEmails' in sch && sch.censeurEmails is list && (lowerEmail in sch.censeurEmails || email in sch.censeurEmails)) ||
+          exists(/databases/$(database)/documents/memberships/$(('mem_' + schoolId + '_censeur_' + safeEmailKey(lowerEmail))))
+        );
+    }
+
+    function isRecipientDirectorInSchool(schoolId, email) {
+      let sch = schoolDoc(schoolId);
+      let lowerEmail = email.lower();
+      return email is string
+        && lowerEmail.size() >= 3
+        && 'ownerEmail' in sch
+        && sch.ownerEmail is string
+        && sch.ownerEmail.lower() == lowerEmail;
+    }
+
+    function isRecipientTeacherInSchool(schoolId, email) {
+      let sch = schoolDoc(schoolId);
+      let lowerEmail = email.lower();
+      return email is string
+        && lowerEmail.size() >= 3
+        && (
+          ('teacherEmails' in sch && sch.teacherEmails is list && (lowerEmail in sch.teacherEmails || email in sch.teacherEmails)) ||
+          exists(/databases/$(database)/documents/memberships/$(('mem_' + schoolId + '_teacher_' + safeEmailKey(lowerEmail))))
+        );
+    }
+
+    function isLeadershipRecipient(schoolId, email) {
+      return isRecipientCenseurInSchool(schoolId, email) || isRecipientDirectorInSchool(schoolId, email);
+    }
+
+    function allowedLeadershipEmails(schoolId) {
+      let sch = schoolDoc(schoolId);
+      let dirs = ('ownerEmail' in sch && sch.ownerEmail is string && sch.ownerEmail.size() >= 3)
+        ? [sch.ownerEmail, sch.ownerEmail.lower()]
+        : [];
+      let cens = ('censeurEmails' in sch && sch.censeurEmails is list) ? sch.censeurEmails : [];
+      return dirs.concat(cens);
+    }
+
+    function allowedSecretaireTargetEmails(schoolId) {
+      let sch = schoolDoc(schoolId);
+      let teas = ('teacherEmails' in sch && sch.teacherEmails is list) ? sch.teacherEmails : [];
+      return allowedLeadershipEmails(schoolId).concat(teas);
+    }
+
+    function audienceOnlyCenseurTargets(schoolId, audience) {
+      let sch = schoolDoc(schoolId);
+      let cens = ('censeurEmails' in sch && sch.censeurEmails is list) ? sch.censeurEmails : [];
+      return audience.size() >= 1 && (
+        (cens.size() > 0 && audience.hasOnly(cens)) ||
+        (
+          audience.size() <= 5 &&
+          isRecipientCenseurInSchool(schoolId, audience[0]) &&
+          (audience.size() < 2 || isRecipientCenseurInSchool(schoolId, audience[1])) &&
+          (audience.size() < 3 || isRecipientCenseurInSchool(schoolId, audience[2])) &&
+          (audience.size() < 4 || isRecipientCenseurInSchool(schoolId, audience[3])) &&
+          (audience.size() < 5 || isRecipientCenseurInSchool(schoolId, audience[4]))
+        )
+      );
+    }
+
+    function audienceOnlyLeadershipTargets(schoolId, audience) {
+      let allowed = allowedLeadershipEmails(schoolId);
+      return audience.size() >= 1 && (
+        (allowed.size() > 0 && audience.hasOnly(allowed)) ||
+        (
+          audience.size() <= 5 &&
+          isLeadershipRecipient(schoolId, audience[0]) &&
+          (audience.size() < 2 || isLeadershipRecipient(schoolId, audience[1])) &&
+          (audience.size() < 3 || isLeadershipRecipient(schoolId, audience[2])) &&
+          (audience.size() < 4 || isLeadershipRecipient(schoolId, audience[3])) &&
+          (audience.size() < 5 || isLeadershipRecipient(schoolId, audience[4]))
+        )
+      );
+    }
+
+    function audienceOnlySecretaireTargets(schoolId, audience) {
+      let allowed = allowedSecretaireTargetEmails(schoolId);
+      return audience.size() >= 1 && (
+        (allowed.size() > 0 && audience.hasOnly(allowed)) ||
+        (audience.size() == 1 && (
+          isRecipientCenseurInSchool(schoolId, audience[0]) ||
+          isRecipientDirectorInSchool(schoolId, audience[0]) ||
+          isRecipientTeacherInSchool(schoolId, audience[0])
+        ))
+      );
+    }
+
+    function validStudentForWrite(studentId, schoolId, docOwnerId) {
+      return isValidId(studentId)
+        && exists(/databases/$(database)/documents/students/$(studentId))
+        && get(/databases/$(database)/documents/students/$(studentId)).data.schoolId == schoolId
+        && get(/databases/$(database)/documents/students/$(studentId)).data.ownerId == docOwnerId
+        && (
+          get(/databases/$(database)/documents/students/$(studentId)).data.ownerId == request.auth.uid ||
+          isCenseurInSchool(schoolId) ||
+          (
+            !isStudentLockedInSchool(schoolId) &&
+            'teacherEmails' in get(/databases/$(database)/documents/students/$(studentId)).data &&
+            authEmail() in get(/databases/$(database)/documents/students/$(studentId)).data.teacherEmails
+          )
+        );
+    }
+
+    function studentParentEmailMatches(studentId, incomingData) {
+      let stu = get(/databases/$(database)/documents/students/$(studentId)).data;
+      let stuParent = ('parentEmail' in stu) ? stu.parentEmail : '';
+      let incParent = ('parentEmail' in incomingData) ? incomingData.parentEmail : '';
+      return stuParent == incParent;
+    }
+
+    function isGradePeriodLocked(schoolId, classe, trimester) {
+      let slug = classe.matches('^(2nde|Seconde|1[eè]re|Premi[eè]re|Tle|Term).*') ? 'lycee' : 'college';
+      let tKey = trimester == 1 ? '1' : (trimester == 2 ? '2' : '3');
+      let lockPath = /databases/$(database)/documents/periodLocks/$(('plock_' + schoolId + '_' + slug + '_T' + tKey));
+      return exists(lockPath) && get(lockPath).data.locked == true;
+    }
+
+    function isStudentPeriodLocked(schoolId, studentId, trimester) {
+      let stu = get(/databases/$(database)/documents/students/$(studentId)).data;
+      return isGradePeriodLocked(schoolId, stu.classe, trimester);
+    }
+
+    function teacherAuthorizedForGrade(schoolId, classe, subjectName) {
+      let memPath = /databases/$(database)/documents/memberships/$(('mem_' + schoolId + '_teacher_' + safeEmailKey(authEmail())));
+      return exists(memPath)
+        && 'assignedClasses' in get(memPath).data
+        && get(memPath).data.assignedClasses is list
+        && classe in get(memPath).data.assignedClasses
+        && (
+          ('assignedSubjects' in get(memPath).data && get(memPath).data.assignedSubjects is list && subjectName.lower() in get(memPath).data.assignedSubjects) ||
+          ('assignedSubject' in get(memPath).data && get(memPath).data.assignedSubject is string && get(memPath).data.assignedSubject.lower() == subjectName.lower())
+        );
+    }
+
+    function canWriteInSchool(schoolId, docOwnerId) {
+      return schoolBelongsToOwner(schoolId, docOwnerId) && (
+        schoolDoc(schoolId).ownerId == request.auth.uid ||
+        ('memberEmails' in schoolDoc(schoolId) && authEmail() in schoolDoc(schoolId).memberEmails) ||
+        isMemberByDocId(schoolId)
+      );
+    }
+
+    function canStaffWriteInSchool(schoolId, docOwnerId) {
+      return schoolBelongsToOwner(schoolId, docOwnerId) && (
+        schoolDoc(schoolId).ownerId == request.auth.uid ||
+        isCenseurInSchool(schoolId) ||
+        isSecretaireInSchool(schoolId) ||
+        (
+          !isStudentLockedInSchool(schoolId) && (
+            ('staffEmails' in schoolDoc(schoolId) && authEmail() in schoolDoc(schoolId).staffEmails) ||
+            ('teacherEmails' in schoolDoc(schoolId) && authEmail() in schoolDoc(schoolId).teacherEmails) ||
+            exists(/databases/$(database)/documents/memberships/$(('mem_' + schoolId + '_teacher_' + safeEmailKey(authEmail()))))
+          )
+        )
+      );
+    }
+
+    function isNullableScore(val) {
+      return val == null || ((val is int || val is float) && val >= 0 && val <= 20);
+    }
+
+    function isValidEmailList(list, maxSize) {
+      return list is list && list.size() <= maxSize && (list.size() == 0 || (list[0] is string && (list.size() == 1 || list[1] is string)));
+    }
+
+    function isValidStringList(list, maxSize) {
+      return list is list && list.size() <= maxSize && (list.size() == 0 || (list[0] is string && (list.size() == 1 || list[1] is string)));
+    }
+
+    // --- Validation Blueprints ---
+    function isValidSchool(data) {
+      return data.keys().hasAll(['ownerId', 'schoolName', 'adminName', 'academicYear', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolName', 'adminName', 'academicYear', 'endOfYearDate', 'motto', 'phone', 'email', 'address', 'city', 'registrationCode', 'theme', 'serverMode', 'localServerLabel', 'localServerUrl', 'lastSyncAtIso', 'lastSyncDirection', 'showFacultativeOnBulletin', 'ownerEmail', 'censeurEmails', 'censeurNames', 'teacherEmails', 'memberEmails', 'staffEmails', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.schoolName is string && data.schoolName.size() >= 2 && data.schoolName.size() <= 120
+        && data.adminName is string && data.adminName.size() >= 2 && data.adminName.size() <= 100
+        && data.academicYear is string && data.academicYear.size() >= 4 && data.academicYear.size() <= 20
+        && (!('endOfYearDate' in data) || (data.endOfYearDate is string && data.endOfYearDate.size() <= 20))
+        && (!('motto' in data) || (data.motto is string && data.motto.size() <= 160))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 30))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 120))
+        && (!('address' in data) || (data.address is string && data.address.size() <= 160))
+        && (!('city' in data) || (data.city is string && data.city.size() <= 80))
+        && (!('registrationCode' in data) || (data.registrationCode is string && data.registrationCode.size() <= 60))
+        && (!('theme' in data) || data.theme in ['violet', 'bleu', 'blanc', 'rouge', 'verte', 'orange', 'marron', 'gris'])
+        && (!('serverMode' in data) || data.serverMode in ['schoolaria', 'school_local'])
+        && (!('localServerLabel' in data) || (data.localServerLabel is string && data.localServerLabel.size() <= 120))
+        && (!('localServerUrl' in data) || (data.localServerUrl is string && data.localServerUrl.size() <= 200))
+        && (!('lastSyncAtIso' in data) || (data.lastSyncAtIso is string && data.lastSyncAtIso.size() <= 40))
+        && (!('lastSyncDirection' in data) || data.lastSyncDirection in ['schoolaria_to_local', 'local_to_schoolaria'])
+        && (!('showFacultativeOnBulletin' in data) || data.showFacultativeOnBulletin is bool)
+        && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 120))
+        && (!('censeurEmails' in data) || isValidEmailList(data.censeurEmails, 20))
+        && (!('censeurNames' in data) || isValidStringList(data.censeurNames, 20))
+        && (!('teacherEmails' in data) || isValidEmailList(data.teacherEmails, 100))
+        && (!('memberEmails' in data) || isValidEmailList(data.memberEmails, 100))
+        && (!('staffEmails' in data) || isValidEmailList(data.staffEmails, 100))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClassroom(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'name', 'level', 'cycle', 'motif', 'accentColor', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'name', 'level', 'cycle', 'series', 'motif', 'accentColor', 'room', 'headTeacher', 'headTeacherEmail', 'slogan', 'closingDate', 'teacherEmails', 'memberEmails', 'managementEmails', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 40
+        && data.level is string && data.level.size() >= 1 && data.level.size() <= 30
+        && data.cycle in ['Primaire', 'Collège', 'Lycée']
+        && (!('series' in data) || (data.series is string && data.series.size() <= 40))
+        && data.motif in ['maths-physique', 'lettres-philo', 'sciences-nat', 'general']
+        && data.accentColor is string && data.accentColor.size() >= 1 && data.accentColor.size() <= 30
+        && (!('room' in data) || (data.room is string && data.room.size() <= 40))
+        && (!('headTeacher' in data) || (data.headTeacher is string && data.headTeacher.size() <= 80))
+        && (!('headTeacherEmail' in data) || (data.headTeacherEmail is string && data.headTeacherEmail.size() <= 120))
+        && (!('slogan' in data) || (data.slogan is string && data.slogan.size() <= 140))
+        && (!('closingDate' in data) || (data.closingDate is string && data.closingDate.size() <= 20))
+        && (!('teacherEmails' in data) || isValidEmailList(data.teacherEmails, 25))
+        && (!('memberEmails' in data) || isValidEmailList(data.memberEmails, 100))
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMembership(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'memberEmail', 'memberName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'memberEmail', 'memberName', 'role', 'assignedClasses', 'assignedSubject', 'assignedSubjects', 'childStudentIds', 'managementEmails', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && data.memberEmail is string && data.memberEmail.size() >= 3 && data.memberEmail.size() <= 120
+        && data.memberName is string && data.memberName.size() >= 2 && data.memberName.size() <= 100
+        && data.role in ['censeur', 'secretaire', 'teacher', 'parent']
+        && (!('assignedClasses' in data) || isValidStringList(data.assignedClasses, 25))
+        && (!('assignedSubject' in data) || (data.assignedSubject is string && data.assignedSubject.size() <= 80))
+        && (!('assignedSubjects' in data) || isValidStringList(data.assignedSubjects, 25))
+        && (!('childStudentIds' in data) || isValidStringList(data.childStudentIds, 15))
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudent(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'matricule', 'nom', 'prenoms', 'sexe', 'age', 'cycle', 'classe', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'matricule', 'nom', 'prenoms', 'sexe', 'age', 'cycle', 'classe', 'guardianName', 'guardianPhone', 'parentEmail', 'studentEmail', 'teacherEmails', 'managementEmails', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && data.matricule is string && data.matricule.size() >= 2 && data.matricule.size() <= 30
+        && data.nom is string && data.nom.size() >= 1 && data.nom.size() <= 80
+        && data.prenoms is string && data.prenoms.size() >= 1 && data.prenoms.size() <= 100
+        && data.sexe in ['M', 'F']
+        && data.age is int && data.age >= 3 && data.age <= 30
+        && data.cycle in ['Primaire', 'Collège', 'Lycée']
+        && data.classe is string && data.classe.size() >= 1 && data.classe.size() <= 40
+        && (!('guardianName' in data) || (data.guardianName is string && data.guardianName.size() <= 100))
+        && (!('guardianPhone' in data) || (data.guardianPhone is string && data.guardianPhone.size() <= 30))
+        && (!('parentEmail' in data) || (data.parentEmail is string && data.parentEmail.size() <= 120))
+        && (!('studentEmail' in data) || (data.studentEmail is string && data.studentEmail.size() <= 120))
+        && (!('teacherEmails' in data) || isValidEmailList(data.teacherEmails, 25))
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && data.status in ['actif', 'archive']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudentLock(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'studentId', 'studentEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'studentId', 'studentEmail', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && isValidId(data.studentId)
+        && data.studentEmail is string && data.studentEmail.size() >= 3 && data.studentEmail.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSubject(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'name', 'cycle', 'coef', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'name', 'cycle', 'coef', 'facultatif', 'teacherName', 'memberEmails', 'managementEmails', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.cycle in ['Primaire', 'Collège', 'Lycée']
+        && (data.coef is int || data.coef is float) && data.coef >= 1 && data.coef <= 10
+        && (!('facultatif' in data) || data.facultatif is bool)
+        && (!('teacherName' in data) || (data.teacherName is string && data.teacherName.size() <= 80))
+        && (!('memberEmails' in data) || isValidEmailList(data.memberEmails, 100))
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGrade(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'studentId', 'classe', 'subjectId', 'subjectName', 'coef', 'trimester', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'studentId', 'classe', 'subjectId', 'subjectName', 'coef', 'trimester', 'int1', 'int2', 'devoir', 'compo', 'examBlancMode', 'appreciation', 'parentEmail', 'teacherEmails', 'managementEmails', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && isValidId(data.studentId)
+        && data.classe is string && data.classe.size() >= 1 && data.classe.size() <= 40
+        && isValidId(data.subjectId)
+        && data.subjectName is string && data.subjectName.size() >= 1 && data.subjectName.size() <= 80
+        && (data.coef is int || data.coef is float) && data.coef >= 1 && data.coef <= 10
+        && data.trimester is int && data.trimester >= 1 && data.trimester <= 3
+        && (!('int1' in data) || isNullableScore(data.int1))
+        && (!('int2' in data) || isNullableScore(data.int2))
+        && (!('devoir' in data) || isNullableScore(data.devoir))
+        && (!('compo' in data) || isNullableScore(data.compo))
+        && (!('examBlancMode' in data) || data.examBlancMode in ['none', 'devoir', 'compo'])
+        && (
+          !('examBlancMode' in data) ||
+          data.examBlancMode == 'none' ||
+          !(data.subjectName.lower() in ['eps', 'am', 'arts menagers', 'arts ménagers', 'education physique et sportive', 'éducation physique et sportive'])
+        )
+        && (!('appreciation' in data) || (data.appreciation is string && data.appreciation.size() <= 200))
+        && (!('parentEmail' in data) || (data.parentEmail is string && data.parentEmail.size() <= 120))
+        && (!('teacherEmails' in data) || isValidEmailList(data.teacherEmails, 25))
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBulletinRemark(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'studentId', 'trimester', 'absences', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'studentId', 'trimester', 'absences', 'conduite', 'decision', 'generalRemark', 'parentEmail', 'teacherEmails', 'managementEmails', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && isValidId(data.studentId)
+        && data.trimester is int && data.trimester >= 1 && data.trimester <= 3
+        && data.absences is int && data.absences >= 0 && data.absences <= 365
+        && (!('conduite' in data) || (data.conduite is string && data.conduite.size() <= 60))
+        && (!('decision' in data) || (data.decision is string && data.decision.size() <= 80))
+        && (!('generalRemark' in data) || (data.generalRemark is string && data.generalRemark.size() <= 400))
+        && (!('parentEmail' in data) || (data.parentEmail is string && data.parentEmail.size() <= 120))
+        && (!('teacherEmails' in data) || isValidEmailList(data.teacherEmails, 25))
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'senderUid', 'senderEmail', 'senderName', 'senderRole', 'recipientEmail', 'recipientName', 'subject', 'body', 'read', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'senderId', 'senderUid', 'senderEmail', 'senderName', 'senderRole', 'recipientEmail', 'recipientName', 'studentId', 'studentName', 'classe', 'subject', 'body', 'read', 'managementEmails', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && (!('senderId' in data) || isValidId(data.senderId))
+        && isValidId(data.senderUid)
+        && data.senderEmail is string && data.senderEmail.size() >= 3 && data.senderEmail.size() <= 120
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 100
+        && data.senderRole in ['admin', 'censeur', 'secretaire', 'teacher', 'parent']
+        && data.recipientEmail is string && data.recipientEmail.size() >= 3 && data.recipientEmail.size() <= 120
+        && data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 100
+        && (!('studentId' in data) || (data.studentId is string && data.studentId.size() <= 128))
+        && (!('studentName' in data) || (data.studentName is string && data.studentName.size() <= 120))
+        && (!('classe' in data) || (data.classe is string && data.classe.size() <= 40))
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 140
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 2000
+        && data.read is bool
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'type', 'title', 'message', 'audienceEmails', 'createdByEmail', 'createdByName', 'read', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'authorId', 'type', 'title', 'message', 'targetClasse', 'studentId', 'audienceEmails', 'dismissedByEmails', 'managementEmails', 'createdByEmail', 'createdByName', 'createdByRole', 'read', 'expiresAt', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && (!('authorId' in data) || isValidId(data.authorId))
+        && data.type in ['grade', 'absence', 'announcement', 'timetable']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 600
+        && (!('targetClasse' in data) || (data.targetClasse is string && data.targetClasse.size() <= 40))
+        && (!('studentId' in data) || (data.studentId is string && data.studentId.size() <= 128))
+        && isValidEmailList(data.audienceEmails, 100)
+        && (!('dismissedByEmails' in data) || isValidEmailList(data.dismissedByEmails, 100))
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 120
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100
+        && (!('createdByRole' in data) || data.createdByRole in ['admin', 'censeur', 'secretaire', 'teacher', 'parent'])
+        && data.read is bool
+        && (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAcademicArchive(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'academicYear', 'closedAtIso', 'closedByEmail', 'closedByName', 'totalStudents', 'promotedCount', 'repeatedCount', 'graduatedCount', 'withdrawnCount', 'classSummaries', 'studentRecords', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'academicYear', 'closedAtIso', 'endOfYearDate', 'closedByEmail', 'closedByName', 'totalStudents', 'promotedCount', 'repeatedCount', 'graduatedCount', 'withdrawnCount', 'classSummaries', 'studentRecords', 'managementEmails', 'createdAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && data.academicYear is string && data.academicYear.size() >= 4 && data.academicYear.size() <= 20
+        && data.closedAtIso is string && data.closedAtIso.size() >= 4 && data.closedAtIso.size() <= 40
+        && (!('endOfYearDate' in data) || (data.endOfYearDate is string && data.endOfYearDate.size() <= 20))
+        && data.closedByEmail is string && data.closedByEmail.size() >= 3 && data.closedByEmail.size() <= 120
+        && data.closedByName is string && data.closedByName.size() >= 1 && data.closedByName.size() <= 100
+        && data.totalStudents is int && data.totalStudents >= 0 && data.totalStudents <= 5000
+        && data.promotedCount is int && data.promotedCount >= 0 && data.promotedCount <= 5000
+        && data.repeatedCount is int && data.repeatedCount >= 0 && data.repeatedCount <= 5000
+        && data.graduatedCount is int && data.graduatedCount >= 0 && data.graduatedCount <= 5000
+        && data.withdrawnCount is int && data.withdrawnCount >= 0 && data.withdrawnCount <= 5000
+        && data.classSummaries is list && data.classSummaries.size() <= 100
+        && data.studentRecords is list && data.studentRecords.size() <= 3000
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'weekKey', 'category', 'severity', 'action', 'details', 'actorUid', 'actorEmail', 'actorName', 'actorRole', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'weekKey', 'category', 'severity', 'action', 'details', 'actorUid', 'actorEmail', 'actorName', 'actorRole', 'targetId', 'createdAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && data.weekKey is string && data.weekKey.matches('^[0-9]{4}-W[0-9]{2}$')
+        && data.category in ['auth', 'student', 'grade', 'bulletin', 'classroom', 'subject', 'timetable', 'attendance', 'period_lock', 'rbac', 'settings', 'security', 'export', 'archive']
+        && data.severity in ['info', 'warning', 'critical']
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 100
+        && data.details is string && data.details.size() >= 1 && data.details.size() <= 500
+        && isValidId(data.actorUid)
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 120
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && data.actorRole in ['admin', 'censeur', 'secretaire', 'teacher', 'parent']
+        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTimetableSlot(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'classe', 'day', 'startTime', 'endTime', 'subjectName', 'teacherEmail', 'teacherName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'classe', 'day', 'startTime', 'endTime', 'subjectName', 'teacherEmail', 'teacherName', 'room', 'teacherEmails', 'memberEmails', 'managementEmails', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && data.classe is string && data.classe.size() >= 1 && data.classe.size() <= 40
+        && data.day in ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi']
+        && data.startTime is string && data.startTime.size() == 5 && data.startTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && data.endTime is string && data.endTime.size() == 5 && data.endTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && data.endTime > data.startTime
+        && data.subjectName is string && data.subjectName.size() >= 1 && data.subjectName.size() <= 80
+        && data.teacherEmail is string && data.teacherEmail.size() >= 3 && data.teacherEmail.size() <= 120
+        && data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 100
+        && (!('room' in data) || (data.room is string && data.room.size() <= 40))
+        && (!('teacherEmails' in data) || isValidEmailList(data.teacherEmails, 25))
+        && (!('memberEmails' in data) || isValidEmailList(data.memberEmails, 100))
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendanceEvent(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'studentId', 'studentName', 'classe', 'trimester', 'type', 'hours', 'subjectName', 'teacherEmail', 'teacherName', 'dateIso', 'justified', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'studentId', 'studentName', 'classe', 'trimester', 'type', 'hours', 'subjectName', 'teacherEmail', 'teacherName', 'dateIso', 'justified', 'note', 'parentEmail', 'teacherEmails', 'managementEmails', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && isValidId(data.studentId)
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120
+        && data.classe is string && data.classe.size() >= 1 && data.classe.size() <= 40
+        && data.trimester is int && data.trimester >= 1 && data.trimester <= 3
+        && data.type in ['absence', 'retard']
+        && data.hours is int && data.hours >= 0 && data.hours <= 24
+        && data.subjectName is string && data.subjectName.size() >= 1 && data.subjectName.size() <= 80
+        && data.teacherEmail is string && data.teacherEmail.size() >= 3 && data.teacherEmail.size() <= 120
+        && data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 100
+        && data.dateIso is string && data.dateIso.size() >= 8 && data.dateIso.size() <= 20
+        && data.justified is bool
+        && (!('note' in data) || (data.note is string && data.note.size() <= 240))
+        && (!('parentEmail' in data) || (data.parentEmail is string && data.parentEmail.size() <= 120))
+        && (!('teacherEmails' in data) || isValidEmailList(data.teacherEmails, 25))
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPeriodLock(data) {
+      return data.keys().hasAll(['ownerId', 'schoolId', 'cycle', 'trimester', 'locked', 'lockedByEmail', 'lockedByName', 'lockedAtIso', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'schoolId', 'cycle', 'trimester', 'locked', 'lockedByEmail', 'lockedByName', 'lockedAtIso', 'managementEmails', 'memberEmails', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.schoolId)
+        && data.cycle in ['Primaire', 'Collège', 'Lycée']
+        && data.trimester is int && data.trimester >= 1 && data.trimester <= 3
+        && data.locked is bool
+        && data.lockedByEmail is string && data.lockedByEmail.size() >= 3 && data.lockedByEmail.size() <= 120
+        && data.lockedByName is string && data.lockedByName.size() >= 1 && data.lockedByName.size() <= 100
+        && data.lockedAtIso is string && data.lockedAtIso.size() >= 4 && data.lockedAtIso.size() <= 40
+        && (!('managementEmails' in data) || isValidEmailList(data.managementEmails, 20))
+        && (!('memberEmails' in data) || isValidEmailList(data.memberEmails, 100))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Match Blocks ---
+
+    match /admins/{adminId} {
+      allow get: if isVerifiedUser() && request.auth.uid == adminId;
+      allow list, write: if false;
+    }
+
+    match /schools/{schoolId} {
+      allow get: if isVerifiedUser() && isValidId(schoolId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        ('memberEmails' in existing() && authEmail() in existing().memberEmails) ||
+        isMemberByDocId(schoolId) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        ('memberEmails' in resource.data && authEmail() in resource.data.memberEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(schoolId)
+        && isValidSchool(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(schoolId)
+        && isValidSchool(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['schoolName', 'adminName', 'academicYear', 'endOfYearDate', 'motto', 'phone', 'email', 'address', 'city', 'registrationCode', 'theme', 'serverMode', 'localServerLabel', 'localServerUrl', 'lastSyncAtIso', 'lastSyncDirection', 'showFacultativeOnBulletin', 'ownerEmail', 'censeurEmails', 'censeurNames', 'teacherEmails', 'memberEmails', 'staffEmails', 'updatedAt'])
+          ) ||
+          (
+            isCenseurInSchool(schoolId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'staffEmails', 'teacherEmails', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(schoolId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /classrooms/{classroomId} {
+      allow get: if isVerifiedUser() && isValidId(classroomId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        (!isStudentLockedInSchool(existing().schoolId) && 'teacherEmails' in existing() && authEmail() in existing().teacherEmails) ||
+        ('memberEmails' in existing() && authEmail() in existing().memberEmails) ||
+        isMemberByDocId(existing().schoolId) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails) ||
+        ('teacherEmails' in resource.data && authEmail() in resource.data.teacherEmails) ||
+        ('memberEmails' in resource.data && authEmail() in resource.data.memberEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(classroomId)
+        && isValidClassroom(incoming())
+        && canManageClassesInSchool(incoming().schoolId, incoming().ownerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(classroomId)
+        && isValidClassroom(incoming())
+        && (existing().ownerId == request.auth.uid || isManagementInSchool(existing().schoolId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            (existing().ownerId == request.auth.uid || isCenseurInSchool(existing().schoolId) || isSecretaireInSchool(existing().schoolId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'level', 'cycle', 'series', 'motif', 'accentColor', 'room', 'headTeacher', 'headTeacherEmail', 'slogan', 'closingDate', 'teacherEmails', 'memberEmails', 'managementEmails', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(classroomId) && (
+        existing().ownerId == request.auth.uid ||
+        isCenseurInSchool(existing().schoolId) ||
+        isSecretaireInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+    }
+
+    match /memberships/{membershipId} {
+      allow get: if isVerifiedUser() && isValidId(membershipId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        existing().memberEmail == authEmail() ||
+        isManagementInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        resource.data.memberEmail == authEmail() ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(membershipId)
+        && isValidMembership(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().role == 'censeur' && incoming().ownerId == request.auth.uid && ownsExistingSchool(incoming().schoolId)) ||
+          (incoming().role in ['secretaire', 'teacher'] && canManagePedagogyInSchool(incoming().schoolId, incoming().ownerId)) ||
+          (incoming().role == 'parent' && canManageStudentsInSchool(incoming().schoolId, incoming().ownerId))
+        )
+        && (
+          incoming().role == 'parent' ||
+          !isStudentLockedEmailInSchool(incoming().schoolId, incoming().memberEmail)
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(membershipId)
+        && isValidMembership(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().role == 'parent' ||
+          !isStudentLockedEmailInSchool(incoming().schoolId, incoming().memberEmail)
+        )
+        && (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberEmail', 'memberName', 'role', 'assignedClasses', 'assignedSubject', 'assignedSubjects', 'childStudentIds', 'managementEmails', 'updatedAt'])
+          ) ||
+          (
+            isCenseurInSchool(existing().schoolId) &&
+            existing().role in ['secretaire', 'teacher', 'parent'] &&
+            incoming().role in ['secretaire', 'teacher', 'parent'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberEmail', 'memberName', 'role', 'assignedClasses', 'assignedSubject', 'assignedSubjects', 'childStudentIds', 'managementEmails', 'updatedAt'])
+          ) ||
+          (
+            isCenseurInSchool(existing().schoolId) &&
+            existing().role == 'censeur' &&
+            incoming().role == 'censeur' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['managementEmails', 'updatedAt'])
+          ) ||
+          (
+            isSecretaireInSchool(existing().schoolId) &&
+            existing().role == 'parent' &&
+            incoming().role == 'parent' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['childStudentIds', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(membershipId) && (
+        existing().ownerId == request.auth.uid ||
+        (isCenseurInSchool(existing().schoolId) && existing().role in ['secretaire', 'teacher', 'parent']) ||
+        isAdmin()
+      );
+    }
+
+    match /students/{studentId} {
+      allow get: if isVerifiedUser() && isValidId(studentId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        ('parentEmail' in existing() && existing().parentEmail == authEmail()) ||
+        (!isStudentLockedInSchool(existing().schoolId) && 'teacherEmails' in existing() && authEmail() in existing().teacherEmails) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails) ||
+        ('parentEmail' in resource.data && resource.data.parentEmail == authEmail()) ||
+        ('teacherEmails' in resource.data && authEmail() in resource.data.teacherEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(studentId)
+        && isValidStudent(incoming())
+        && canManageEnrollmentsInSchool(incoming().schoolId, incoming().ownerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(studentId)
+        && isValidStudent(incoming())
+        && (existing().ownerId == request.auth.uid || isManagementInSchool(existing().schoolId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            (existing().ownerId == request.auth.uid || isSecretaireInSchool(existing().schoolId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['matricule', 'nom', 'prenoms', 'sexe', 'age', 'cycle', 'classe', 'guardianName', 'guardianPhone', 'parentEmail', 'studentEmail', 'teacherEmails', 'managementEmails', 'status', 'updatedAt'])
+          ) ||
+          (
+            isCenseurInSchool(existing().schoolId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['classe', 'cycle', 'teacherEmails', 'parentEmail', 'managementEmails', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(studentId) && (
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+    }
+
+    match /studentLocks/{lockId} {
+      allow get: if isVerifiedUser() && isValidId(lockId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        existing().studentEmail == authEmail() ||
+        isManagementInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        resource.data.studentEmail == authEmail()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(lockId)
+        && isValidStudentLock(incoming())
+        && incoming().studentEmail == incoming().studentEmail.lower()
+        && lockId == ('stulock_' + incoming().schoolId + '_' + safeEmailKey(incoming().studentEmail))
+        && canManageEnrollmentsInSchool(incoming().schoolId, incoming().ownerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(lockId)
+        && isValidStudentLock(incoming())
+        && incoming().studentEmail == incoming().studentEmail.lower()
+        && (existing().ownerId == request.auth.uid || isSecretaireInSchool(existing().schoolId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['studentId', 'studentEmail', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(lockId) && (
+        existing().ownerId == request.auth.uid ||
+        isSecretaireInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+    }
+
+    match /subjects/{subjectId} {
+      allow get: if isVerifiedUser() && isValidId(subjectId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        ('memberEmails' in existing() && authEmail() in existing().memberEmails) ||
+        isMemberByDocId(existing().schoolId) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails) ||
+        ('memberEmails' in resource.data && authEmail() in resource.data.memberEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(subjectId)
+        && isValidSubject(incoming())
+        && canManagePedagogyInSchool(incoming().schoolId, incoming().ownerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(subjectId)
+        && isValidSubject(incoming())
+        && (existing().ownerId == request.auth.uid || isCenseurInSchool(existing().schoolId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'cycle', 'coef', 'facultatif', 'teacherName', 'memberEmails', 'managementEmails', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(subjectId) && (
+        existing().ownerId == request.auth.uid ||
+        isCenseurInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+    }
+
+    match /grades/{gradeId} {
+      allow get: if isVerifiedUser() && isValidId(gradeId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        ('parentEmail' in existing() && existing().parentEmail == authEmail()) ||
+        (!isStudentLockedInSchool(existing().schoolId) && 'teacherEmails' in existing() && authEmail() in existing().teacherEmails) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails) ||
+        ('parentEmail' in resource.data && resource.data.parentEmail == authEmail()) ||
+        ('teacherEmails' in resource.data && authEmail() in resource.data.teacherEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(gradeId)
+        && isValidGrade(incoming())
+        && (
+          incoming().ownerId == request.auth.uid ||
+          (
+            (
+              isCenseurInSchool(incoming().schoolId) ||
+              (
+                !isStudentLockedInSchool(incoming().schoolId) &&
+                !isGradePeriodLocked(incoming().schoolId, incoming().classe, incoming().trimester) &&
+                ('teacherEmails' in incoming() && authEmail() in incoming().teacherEmails) &&
+                teacherAuthorizedForGrade(incoming().schoolId, incoming().classe, incoming().subjectName)
+              )
+            ) &&
+            studentParentEmailMatches(incoming().studentId, incoming())
+          )
+        )
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && validStudentForWrite(incoming().studentId, incoming().schoolId, incoming().ownerId);
+      allow update: if isVerifiedUser()
+        && isValidId(gradeId)
+        && isValidGrade(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && incoming().studentId == existing().studentId
+        && incoming().subjectId == existing().subjectId
+        && incoming().trimester == existing().trimester
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            (existing().ownerId == request.auth.uid || isAdmin()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['classe', 'subjectName', 'coef', 'int1', 'int2', 'devoir', 'compo', 'examBlancMode', 'appreciation', 'parentEmail', 'teacherEmails', 'managementEmails', 'updatedAt'])
+          ) ||
+          (
+            isCenseurInSchool(existing().schoolId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['classe', 'subjectName', 'coef', 'int1', 'int2', 'devoir', 'compo', 'examBlancMode', 'appreciation', 'parentEmail', 'teacherEmails', 'managementEmails', 'updatedAt'])
+          ) ||
+          (
+            isSecretaireInSchool(existing().schoolId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['classe', 'updatedAt'])
+          ) ||
+          (
+            !isStudentLockedInSchool(existing().schoolId) &&
+            !isGradePeriodLocked(existing().schoolId, existing().classe, existing().trimester) &&
+            ('teacherEmails' in existing() && authEmail() in existing().teacherEmails) &&
+            teacherAuthorizedForGrade(existing().schoolId, existing().classe, existing().subjectName) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['int1', 'int2', 'devoir', 'compo', 'examBlancMode', 'appreciation', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(gradeId) && (
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+    }
+
+    match /bulletinRemarks/{remarkId} {
+      allow get: if isVerifiedUser() && isValidId(remarkId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        ('parentEmail' in existing() && existing().parentEmail == authEmail()) ||
+        (!isStudentLockedInSchool(existing().schoolId) && 'teacherEmails' in existing() && authEmail() in existing().teacherEmails) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails) ||
+        ('parentEmail' in resource.data && resource.data.parentEmail == authEmail()) ||
+        ('teacherEmails' in resource.data && authEmail() in resource.data.teacherEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(remarkId)
+        && isValidBulletinRemark(incoming())
+        && (
+          incoming().ownerId == request.auth.uid ||
+          (
+            (
+              isCenseurInSchool(incoming().schoolId) ||
+              (
+                !isStudentLockedInSchool(incoming().schoolId) &&
+                !isStudentPeriodLocked(incoming().schoolId, incoming().studentId, incoming().trimester) &&
+                ('teacherEmails' in incoming() && authEmail() in incoming().teacherEmails)
+              )
+            ) &&
+            studentParentEmailMatches(incoming().studentId, incoming())
+          )
+        )
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && validStudentForWrite(incoming().studentId, incoming().schoolId, incoming().ownerId);
+      allow update: if isVerifiedUser()
+        && isValidId(remarkId)
+        && isValidBulletinRemark(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && incoming().studentId == existing().studentId
+        && incoming().trimester == existing().trimester
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            (existing().ownerId == request.auth.uid || isAdmin()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['absences', 'conduite', 'decision', 'generalRemark', 'parentEmail', 'teacherEmails', 'managementEmails', 'updatedAt'])
+          ) ||
+          (
+            isCenseurInSchool(existing().schoolId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['absences', 'conduite', 'decision', 'generalRemark', 'parentEmail', 'teacherEmails', 'managementEmails', 'updatedAt'])
+          ) ||
+          (
+            !isStudentLockedInSchool(existing().schoolId) &&
+            !isStudentPeriodLocked(existing().schoolId, existing().studentId, existing().trimester) &&
+            ('teacherEmails' in existing() && authEmail() in existing().teacherEmails) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['absences', 'conduite', 'decision', 'generalRemark', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(remarkId) && (
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+    }
+
+    match /messages/{messageId} {
+      allow get: if isVerifiedUser() && isValidId(messageId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        ('senderId' in existing() && existing().senderId == request.auth.uid) ||
+        existing().senderUid == request.auth.uid ||
+        existing().senderEmail == authEmail() ||
+        existing().recipientEmail == authEmail() ||
+        isDirectorInSchool(existing().schoolId) ||
+        isCenseurInSchool(existing().schoolId) ||
+        isTeacherInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        ('senderId' in resource.data && resource.data.senderId == request.auth.uid) ||
+        resource.data.senderUid == request.auth.uid ||
+        resource.data.senderEmail == authEmail() ||
+        resource.data.recipientEmail == authEmail() ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(messageId)
+        && isValidMessage(incoming())
+        && 'senderId' in incoming()
+        && incoming().senderId == request.auth.uid
+        && incoming().senderUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && schoolBelongsToOwner(incoming().schoolId, incoming().ownerId)
+        && (
+          (incoming().ownerId == request.auth.uid && ownsExistingSchool(incoming().schoolId)) ||
+          (
+            incoming().senderEmail == authEmail()
+            && incoming().read == false
+            && (
+              isDirectorInSchool(incoming().schoolId) ||
+              isCenseurInSchool(incoming().schoolId) ||
+              isAdmin() ||
+              (
+                isTeacherInSchool(incoming().schoolId) &&
+                canStaffWriteInSchool(incoming().schoolId, incoming().ownerId) &&
+                (
+                  isRecipientCenseurInSchool(incoming().schoolId, incoming().recipientEmail) ||
+                  isRecipientDirectorInSchool(incoming().schoolId, incoming().recipientEmail)
+                )
+              ) ||
+              (
+                isSecretaireInSchool(incoming().schoolId) &&
+                (
+                  isRecipientCenseurInSchool(incoming().schoolId, incoming().recipientEmail) ||
+                  isRecipientDirectorInSchool(incoming().schoolId, incoming().recipientEmail) ||
+                  isRecipientTeacherInSchool(incoming().schoolId, incoming().recipientEmail)
+                )
+              ) ||
+              (
+                incoming().senderRole == 'parent' &&
+                canWriteInSchool(incoming().schoolId, incoming().ownerId) &&
+                !isManagementInSchool(incoming().schoolId) &&
+                isRecipientCenseurInSchool(incoming().schoolId, incoming().recipientEmail)
+              )
+            )
+          )
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(messageId)
+        && isValidMessage(incoming())
+        && (
+          existing().ownerId == request.auth.uid ||
+          existing().recipientEmail == authEmail() ||
+          isDirectorInSchool(existing().schoolId) ||
+          isCenseurInSchool(existing().schoolId) ||
+          isAdmin()
+        )
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && (!('senderId' in existing()) || ('senderId' in incoming() && incoming().senderId == existing().senderId))
+        && incoming().senderUid == existing().senderUid
+        && incoming().senderEmail == existing().senderEmail
+        && incoming().senderRole == existing().senderRole
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(messageId) && (
+        existing().ownerId == request.auth.uid ||
+        ('senderId' in existing() && existing().senderId == request.auth.uid) ||
+        existing().senderUid == request.auth.uid ||
+        existing().senderEmail == authEmail() ||
+        existing().recipientEmail == authEmail() ||
+        isDirectorInSchool(existing().schoolId) ||
+        isCenseurInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isVerifiedUser() && isValidId(notificationId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        isCenseurInSchool(existing().schoolId) ||
+        existing().createdByEmail == authEmail() ||
+        authEmail() in existing().audienceEmails ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        resource.data.createdByEmail == authEmail() ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails) ||
+        authEmail() in resource.data.audienceEmails
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && (!('authorId' in incoming()) || incoming().authorId == request.auth.uid)
+        && 'createdByRole' in incoming()
+        && incoming().audienceEmails.size() >= 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && schoolBelongsToOwner(incoming().schoolId, incoming().ownerId)
+        && (
+          (incoming().ownerId == request.auth.uid && ownsExistingSchool(incoming().schoolId)) ||
+          (
+            incoming().createdByEmail == authEmail()
+            && incoming().read == false
+            && (
+              (incoming().createdByRole == 'admin' && isAdmin()) ||
+              (incoming().createdByRole == 'censeur' && isCenseurInSchool(incoming().schoolId)) ||
+              (
+                incoming().createdByRole == 'secretaire' &&
+                isSecretaireInSchool(incoming().schoolId) &&
+                audienceOnlySecretaireTargets(incoming().schoolId, incoming().audienceEmails)
+              ) ||
+          (
+            incoming().createdByRole == 'teacher' &&
+            canStaffWriteInSchool(incoming().schoolId, incoming().ownerId) &&
+            !isStudentLockedInSchool(incoming().schoolId) &&
+            (
+              audienceOnlyLeadershipTargets(incoming().schoolId, incoming().audienceEmails) ||
+              (
+                incoming().type == 'timetable' &&
+                incoming().audienceEmails.size() == 1 &&
+                incoming().audienceEmails[0] == authEmail()
+              )
+            )
+          ) ||
+          (
+            incoming().createdByRole == 'parent' &&
+            canWriteInSchool(incoming().schoolId, incoming().ownerId) &&
+            audienceOnlyCenseurTargets(incoming().schoolId, incoming().audienceEmails)
+          )
+            )
+          )
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && (
+          existing().ownerId == request.auth.uid ||
+          authEmail() in existing().audienceEmails ||
+          isCenseurInSchool(existing().schoolId) ||
+          isAdmin()
+        )
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && (!('authorId' in existing()) || ('authorId' in incoming() && incoming().authorId == existing().authorId))
+        && incoming().createdByEmail == existing().createdByEmail
+        && (!('createdByRole' in existing()) || ('createdByRole' in incoming() && incoming().createdByRole == existing().createdByRole))
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['read', 'dismissedByEmails', 'managementEmails', 'updatedAt'])
+          ) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['read', 'dismissedByEmails', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(notificationId) && (
+        existing().ownerId == request.auth.uid ||
+        existing().createdByEmail == authEmail() ||
+        isCenseurInSchool(existing().schoolId) ||
+        (authEmail() in existing().audienceEmails && existing().audienceEmails.size() <= 1) ||
+        isAdmin()
+      );
+    }
+
+    match /academicArchives/{archiveId} {
+      allow get: if isVerifiedUser() && isValidId(archiveId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(archiveId)
+        && isValidAcademicArchive(incoming())
+        && incoming().ownerId == request.auth.uid
+        && ownsExistingSchool(incoming().schoolId)
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(archiveId)
+        && isValidAcademicArchive(incoming())
+        && (existing().ownerId == request.auth.uid || isCenseurInSchool(existing().schoolId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && incoming().academicYear == existing().academicYear
+        && incoming().closedAtIso == existing().closedAtIso
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['managementEmails']);
+      allow delete: if isVerifiedUser() && isValidId(archiveId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().actorUid == request.auth.uid
+        && incoming().actorEmail == authEmail()
+        && incoming().createdAt == request.time
+        && canWriteInSchool(incoming().schoolId, incoming().ownerId)
+        && (
+          (incoming().actorRole == 'parent' && incoming().category == 'auth' && incoming().severity == 'info') ||
+          (incoming().actorRole == 'teacher' && canStaffWriteInSchool(incoming().schoolId, incoming().ownerId)) ||
+          (incoming().actorRole == 'censeur' && isCenseurInSchool(incoming().schoolId)) ||
+          (incoming().actorRole == 'secretaire' && isSecretaireInSchool(incoming().schoolId)) ||
+          (incoming().actorRole == 'admin' && (incoming().ownerId == request.auth.uid || isAdmin()))
+        );
+      allow update, delete: if false;
+    }
+
+    // Emplois du temps : lecture pour toute l'école / prof / parents, modification UNIQUEMENT par le Censeur (même s'il est prof)
+    match /timetableSlots/{slotId} {
+      allow get: if isVerifiedUser() && isValidId(slotId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        isTeacherInSchool(existing().schoolId) ||
+        ('memberEmails' in existing() && authEmail() in existing().memberEmails) ||
+        isMemberByDocId(existing().schoolId) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails) ||
+        ('teacherEmails' in resource.data && authEmail() in resource.data.teacherEmails) ||
+        ('memberEmails' in resource.data && authEmail() in resource.data.memberEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(slotId)
+        && isValidTimetableSlot(incoming())
+        && schoolBelongsToOwner(incoming().schoolId, incoming().ownerId)
+        && (incoming().ownerId == request.auth.uid || isCenseurInSchool(incoming().schoolId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(slotId)
+        && isValidTimetableSlot(incoming())
+        && (existing().ownerId == request.auth.uid || isCenseurInSchool(existing().schoolId))
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['classe', 'day', 'startTime', 'endTime', 'subjectName', 'teacherEmail', 'teacherName', 'room', 'teacherEmails', 'memberEmails', 'managementEmails', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(slotId) && (
+        existing().ownerId == request.auth.uid ||
+        isCenseurInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+    }
+
+    // Signalements d'assiduité (absences en heures + retards comptabilisés par élève)
+    match /attendanceEvents/{eventId} {
+      allow get: if isVerifiedUser() && isValidId(eventId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        ('parentEmail' in existing() && existing().parentEmail == authEmail()) ||
+        (!isStudentLockedInSchool(existing().schoolId) && 'teacherEmails' in existing() && authEmail() in existing().teacherEmails) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails) ||
+        ('parentEmail' in resource.data && resource.data.parentEmail == authEmail()) ||
+        ('teacherEmails' in resource.data && authEmail() in resource.data.teacherEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(eventId)
+        && isValidAttendanceEvent(incoming())
+        && (
+          incoming().ownerId == request.auth.uid ||
+          isCenseurInSchool(incoming().schoolId) ||
+          (
+            !isStudentLockedInSchool(incoming().schoolId) &&
+            incoming().teacherEmail == authEmail() &&
+            ('teacherEmails' in incoming() && authEmail() in incoming().teacherEmails) &&
+            studentParentEmailMatches(incoming().studentId, incoming())
+          )
+        )
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && validStudentForWrite(incoming().studentId, incoming().schoolId, incoming().ownerId);
+      allow update: if isVerifiedUser()
+        && isValidId(eventId)
+        && isValidAttendanceEvent(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && incoming().studentId == existing().studentId
+        && incoming().trimester == existing().trimester
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            (existing().ownerId == request.auth.uid || isCenseurInSchool(existing().schoolId) || isAdmin()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['justified', 'hours', 'note', 'parentEmail', 'teacherEmails', 'managementEmails', 'updatedAt'])
+          ) ||
+          (
+            !isStudentLockedInSchool(existing().schoolId) &&
+            existing().teacherEmail == authEmail() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['justified', 'hours', 'note', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(eventId) && (
+        existing().ownerId == request.auth.uid ||
+        isCenseurInSchool(existing().schoolId) ||
+        (!isStudentLockedInSchool(existing().schoolId) && existing().teacherEmail == authEmail()) ||
+        isAdmin()
+      );
+    }
+
+    // Verrouillage officiel des périodes (Trimestre / Semestre) par Directeur ou Censeur
+    match /periodLocks/{lockId} {
+      allow get: if isVerifiedUser() && isValidId(lockId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        isManagementInSchool(existing().schoolId) ||
+        isTeacherInSchool(existing().schoolId) ||
+        ('memberEmails' in existing() && authEmail() in existing().memberEmails) ||
+        isMemberByDocId(existing().schoolId) ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        ('managementEmails' in resource.data && authEmail() in resource.data.managementEmails) ||
+        ('memberEmails' in resource.data && authEmail() in resource.data.memberEmails)
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(lockId)
+        && isValidPeriodLock(incoming())
+        && schoolBelongsToOwner(incoming().schoolId, incoming().ownerId)
+        && (incoming().ownerId == request.auth.uid || isCenseurInSchool(incoming().schoolId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(lockId)
+        && isValidPeriodLock(incoming())
+        && (existing().ownerId == request.auth.uid || isCenseurInSchool(existing().schoolId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().schoolId == existing().schoolId
+        && incoming().cycle == existing().cycle
+        && incoming().trimester == existing().trimester
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['locked', 'lockedByEmail', 'lockedByName', 'lockedAtIso', 'managementEmails', 'memberEmails', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(lockId) && (
+        existing().ownerId == request.auth.uid ||
+        isCenseurInSchool(existing().schoolId) ||
+        isAdmin()
+      );
+    }
+  }
+}
